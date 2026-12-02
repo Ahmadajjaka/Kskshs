@@ -45,7 +45,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          yes | sdkmanager --licenses
+          sdkmanager --licenses
 
           sdkmanager \
             "platforms;android-36.1" \
