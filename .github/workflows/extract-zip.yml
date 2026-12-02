@@ -1,0 +1,58 @@
+
+name: Extract ZIP and Remove Archive
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  extract:
+    name: Extract ZIP into Repository
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Extract ZIP Files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ZIP_FILE="خردوات-المامو (5).zip"
+
+          if [ ! -f "$ZIP_FILE" ]; then
+            echo "ERROR: ZIP file not found: $ZIP_FILE"
+            exit 1
+          fi
+
+          TEMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TEMP_DIR"' EXIT
+
+          echo "Extracting: $ZIP_FILE"
+
+          unzip -q "$ZIP_FILE" -d "$TEMP_DIR"
+
+          cp -a "$TEMP_DIR"/. .
+
+          rm -f -- "$ZIP_FILE"
+
+          echo "ZIP extracted successfully."
+          echo "Original ZIP deleted."
+
+      - name: Commit Extracted Files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A
+
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+
+          git commit -m "Extract ZIP files and remove archive"
+          git push
