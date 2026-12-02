@@ -1,127 +1,174 @@
-name: Android Build & Signing Verification
+
+name: MAMO APK Build + Firebase Fingerprints
 
 on:
-  push:
-    branches: [ main, master ]
-  pull_request:
-    branches: [ main, master ]
   workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mamo-android-build-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build-and-verify-signing:
-    name: Build APK & Verify SHA-1 / SHA-256
+  build:
+    name: Build MAMO Android APK and Print SHA
     runs-on: ubuntu-latest
+    timeout-minutes: 90
 
     steps:
-      - name: Checkout repository
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      - name: Setup Java 21
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
-      - name: Set up Android SDK
+      - name: Setup Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
 
-      - name: Set up Gradle (9.3.1)
-        uses: gradle/actions/setup-gradle@v4
+      - name: Setup Gradle 9.3.1
+        uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '9.3.1'
 
-      - name: Restore debug.keystore from debug.keystore.base64 (without modifying key)
+      - name: Install Android SDK Packages
+        shell: bash
         run: |
-          if [ -f "debug.keystore.base64" ]; then
-            base64 -d debug.keystore.base64 > debug.keystore
-            echo "Restored existing debug.keystore from debug.keystore.base64"
-          elif [ -f "debug.keystore" ]; then
-            echo "Using existing debug.keystore in workspace"
+          set -euo pipefail
+
+          yes | sdkmanager --licenses
+
+          sdkmanager \
+            "platforms;android-36.1" \
+            "build-tools;36.0.0" \
+            "platform-tools"
+
+      - name: Verify Android Project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Checking MAMO Android project..."
+
+          test -f settings.gradle.kts
+          test -f build.gradle.kts
+          test -f app/build.gradle.kts
+          test -f app/src/main/AndroidManifest.xml
+          test -f gradle/wrapper/gradle-wrapper.properties
+
+          echo "Project structure verified."
+          echo "Project name: AlMamoHardware"
+          echo "Application ID: com.aistudio.almamohardware.k7m2xp"
+
+      - name: Prepare Debug Keystore
+        shell: bash
+        env:
+          MAMO_KEYSTORE_BASE64: ${{ secrets.MAMO_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "${MAMO_KEYSTORE_BASE64:-}" ]; then
+            echo "$MAMO_KEYSTORE_BASE64" | base64 --decode > debug.keystore
+            echo "Using saved MAMO debug keystore"
           else
-            echo "::error::Missing debug.keystore and debug.keystore.base64. Refusing to generate a new keystore."
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=MAMO Hardware,O=AlMamo,C=US"
+
+            echo "Generated new MAMO debug keystore"
+          fi
+
+          test -s debug.keystore
+
+      - name: Build MAMO APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          gradle --version
+
+          gradle :app:assembleDebug \
+            --no-daemon \
+            --stacktrace
+
+      - name: Extract APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p dist
+
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+
+          if [ ! -f "$APK" ]; then
+            echo "ERROR: MAMO APK not found."
+            echo "Available build outputs:"
+            find app/build/outputs -type f || true
             exit 1
           fi
 
-      - name: Check optional release keystore secrets
-        id: release_check
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
-            echo "has_release=true" >> "$GITHUB_OUTPUT"
-            echo "Release keystore restored from GitHub Secrets (my-upload-key.jks)."
-          else
-            echo "has_release=false" >> "$GITHUB_OUTPUT"
-            echo "No release keystore secrets configured (KEYSTORE_BASE64 / STORE_PASSWORD / KEY_PASSWORD). Skipping release APK build."
-          fi
+          cp "$APK" dist/MAMO-Hardware-debug.apk
 
-      - name: Run Gradle signingReport
-        env:
-          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          gradle :app:signingReport --no-daemon --no-configuration-cache
+          echo "MAMO APK successfully generated."
 
-      - name: Build Debug APK
+      - name: Print SHA-1 and SHA-256
+        shell: bash
         run: |
-          gradle :app:assembleDebug --no-daemon
+          set -euo pipefail
 
-      - name: Print actual Debug APK signing certificate (SHA-1 & SHA-256)
-        run: |
-          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
-          DEBUG_APK="app/build/outputs/apk/debug/app-debug.apk"
-          echo "=== Actual Debug APK Signing Certificate ($DEBUG_APK) ==="
-          "$APKSIGNER" verify --print-certs "$DEBUG_APK" | tee debug_certs.txt
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "### Debug APK Certificate (\`com.aistudio.almamohardware.k7m2xp\`)" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          cat debug_certs.txt >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "================================"
+            echo "     MAMO HARDWARE FINGERPRINTS"
+            echo "================================"
 
-      - name: Build Release APK (when release keystore secrets are provided)
-        if: steps.release_check.outputs.has_release == 'true'
-        env:
-          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          gradle :app:assembleRelease --no-daemon
+            echo ""
+            echo "APPLICATION ID:"
+            echo "com.aistudio.almamohardware.k7m2xp"
 
-      - name: Print actual Release APK & Keystore certificates (SHA-1 & SHA-256)
-        if: steps.release_check.outputs.has_release == 'true'
-        env:
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-        run: |
-          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
-          RELEASE_APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
-          echo "=== Actual Release APK Signing Certificate ($RELEASE_APK) ==="
-          "$APKSIGNER" verify --print-certs "$RELEASE_APK" | tee release_certs.txt
-          echo "=== Keystore Verification (my-upload-key.jks, alias: upload) ==="
-          keytool -list -v -keystore my-upload-key.jks -storepass "$STORE_PASSWORD" -alias upload | grep -E 'Alias name|SHA1:|SHA256:'
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "### Release APK Certificate (\`com.aistudio.almamohardware.k7m2xp\`)" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          cat release_certs.txt >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+            echo ""
+            echo "APK SIGNING CERTIFICATE:"
+            keytool -printcert -jarfile dist/MAMO-Hardware-debug.apk
 
-      - name: Clean up temporary release keystore
-        if: always()
-        run: |
-          rm -f my-upload-key.jks
+            echo ""
+            echo "KEYSTORE FINGERPRINTS:"
+            keytool -list -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey
 
-      - name: Upload Debug APK artifact
+            echo ""
+            echo "APK FILE SHA-256:"
+            sha256sum dist/MAMO-Hardware-debug.apk
+
+            echo ""
+            echo "APK SIZE:"
+            ls -lh dist/MAMO-Hardware-debug.apk
+
+            echo ""
+            echo "BUILD COMPLETED"
+          } | tee dist/fingerprints.txt
+
+      - name: Upload MAMO APK and Fingerprints
         uses: actions/upload-artifact@v4
         with:
-          name: mamo-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
-
-      - name: Upload Release APK artifact
-        if: steps.release_check.outputs.has_release == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: mamo-release-apk
-          path: app/build/outputs/apk/release/*.apk
+          name: MAMO-Hardware-Android-APK
+          path: |
+            dist/MAMO-Hardware-debug.apk
+            dist/fingerprints.txt
+          if-no-files-found: error
+          retention-days: 30
